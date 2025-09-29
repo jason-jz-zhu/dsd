@@ -1,0 +1,419 @@
+# Ad Click ETL Pipeline Monitoring Configuration
+# Complete monitoring, alerting, and dashboard setup
+
+# CloudWatch/Stackdriver Metrics
+metrics:
+  custom_metrics:
+    - name: etl_pipeline_duration
+      unit: seconds
+      dimensions:
+        - pipeline_stage
+        - process_date
+
+    - name: records_processed
+      unit: count
+      dimensions:
+        - data_layer
+        - event_type
+        - process_date
+
+    - name: data_quality_score
+      unit: percentage
+      dimensions:
+        - check_type
+        - table_name
+        - process_date
+
+    - name: duplicate_rate
+      unit: percentage
+      dimensions:
+        - table_name
+        - process_date
+
+    - name: late_arrival_percentage
+      unit: percentage
+      dimensions:
+        - hours_late
+        - process_date
+
+    - name: attribution_rate
+      unit: percentage
+      dimensions:
+        - campaign_id
+        - process_date
+
+    - name: storage_usage
+      unit: gigabytes
+      dimensions:
+        - data_layer
+        - partition_date
+
+    - name: query_slot_usage
+      unit: slot_seconds
+      dimensions:
+        - query_type
+        - user
+
+# Alert Rules
+alerts:
+  # Critical Alerts (Page immediately)
+  critical:
+    - name: pipeline_failure
+      condition: |
+        airflow_dag_status{dag_id="ad_click_etl_pipeline"} != "success"
+        FOR 5 minutes
+      threshold: 1
+      action: page_oncall
+      description: "Main ETL pipeline has failed"
+      runbook_url: "https://wiki.company.com/etl-pipeline-failure"
+
+    - name: no_data_received
+      condition: |
+        rate(records_processed[1h]) == 0
+        AND hour() >= 8 AND hour() <= 20
+      action: page_oncall
+      description: "No data received for 1 hour during business hours"
+
+    - name: extreme_volume_anomaly
+      condition: |
+        abs(records_processed - avg_over_time(records_processed[7d]))
+        / avg_over_time(records_processed[7d]) > 0.75
+      action: page_oncall
+      description: "Data volume differs by >75% from 7-day average"
+
+    - name: critical_storage_full
+      condition: |
+        storage_usage / storage_limit > 0.95
+      action: page_oncall
+      description: "Storage usage above 95%"
+
+  # High Priority Alerts (Email + Slack)
+  high:
+    - name: high_duplicate_rate
+      condition: |
+        duplicate_rate > 5
+      threshold_percentage: 5
+      action:
+        - email_team
+        - slack_data_channel
+      description: "Duplicate rate exceeds 5%"
+
+    - name: data_quality_degradation
+      condition: |
+        data_quality_score < 0.8
+        FOR 15 minutes
+      action:
+        - email_team
+        - slack_data_channel
+      description: "Data quality score below 80%"
+
+    - name: high_late_arrival
+      condition: |
+        late_arrival_percentage > 10
+      action:
+        - email_team
+        - slack_data_channel
+      description: "More than 10% of data arriving late"
+
+    - name: low_attribution_rate
+      condition: |
+        attribution_rate < 50
+      action: email_team
+      description: "Click attribution rate below 50%"
+
+  # Medium Priority Alerts (Email only)
+  medium:
+    - name: slow_processing
+      condition: |
+        etl_pipeline_duration > 7200
+      threshold_seconds: 7200
+      action: email_team
+      description: "Pipeline taking longer than 2 hours"
+
+    - name: cost_threshold_warning
+      condition: |
+        daily_processing_cost > 50
+      threshold_dollars: 50
+      action: email_team
+      description: "Daily processing cost exceeds $50"
+
+    - name: schema_drift_detected
+      condition: |
+        schema_changes_detected > 0
+      action: email_team
+      description: "Schema changes detected in source data"
+
+  # Low Priority Alerts (Log only)
+  low:
+    - name: optimization_needed
+      condition: |
+        days_since_last_optimize > 14
+      action: log_only
+      description: "Tables haven't been optimized in 2 weeks"
+
+    - name: unused_partitions
+      condition: |
+        unused_partition_count > 30
+      action: log_only
+      description: "More than 30 unused partitions detected"
+
+# Dashboard Configuration
+dashboards:
+  - name: "Ad Click ETL Pipeline Overview"
+    refresh_interval: 60s
+    panels:
+      - title: "Pipeline Status"
+        type: stat
+        query: |
+          SELECT
+            CASE
+              WHEN MAX(completion_time) > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 HOUR)
+              THEN 'Healthy'
+              ELSE 'Delayed'
+            END as status
+          FROM pipeline_runs
+          WHERE pipeline_name = 'ad_click_etl'
+
+      - title: "Daily Record Volume"
+        type: timeseries
+        query: |
+          SELECT
+            process_date,
+            SUM(record_count) as total_records
+          FROM processing_metrics
+          WHERE process_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
+          GROUP BY process_date
+          ORDER BY process_date
+
+      - title: "Data Quality Scores"
+        type: gauge
+        query: |
+          SELECT
+            check_type,
+            AVG(quality_score) as avg_score
+          FROM data_quality_results
+          WHERE check_date = CURRENT_DATE()
+          GROUP BY check_type
+
+      - title: "Processing Time Trend"
+        type: line_chart
+        query: |
+          SELECT
+            process_date,
+            pipeline_stage,
+            AVG(duration_seconds) as avg_duration
+          FROM pipeline_metrics
+          WHERE process_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)
+          GROUP BY process_date, pipeline_stage
+          ORDER BY process_date, pipeline_stage
+
+      - title: "Campaign Performance"
+        type: table
+        query: |
+          SELECT
+            campaign_id,
+            SUM(impressions) as total_impressions,
+            SUM(clicks) as total_clicks,
+            ROUND(SUM(clicks) / SUM(impressions) * 100, 2) as ctr,
+            SUM(attributed_clicks) as attributed_clicks,
+            ROUND(SUM(total_revenue) - SUM(total_cost), 2) as profit
+          FROM campaign_daily_metrics
+          WHERE event_date = CURRENT_DATE()
+          GROUP BY campaign_id
+          ORDER BY profit DESC
+          LIMIT 20
+
+      - title: "Error Rate by Stage"
+        type: bar_chart
+        query: |
+          SELECT
+            pipeline_stage,
+            COUNT(CASE WHEN status = 'failed' THEN 1 END) as failures,
+            COUNT(*) as total_runs,
+            ROUND(COUNT(CASE WHEN status = 'failed' THEN 1 END) / COUNT(*) * 100, 2) as error_rate
+          FROM pipeline_runs
+          WHERE run_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)
+          GROUP BY pipeline_stage
+
+      - title: "Late Arrival Distribution"
+        type: histogram
+        query: |
+          SELECT
+            TIMESTAMP_DIFF(ingestion_timestamp, event_timestamp, HOUR) as hours_late,
+            COUNT(*) as record_count
+          FROM bronze_events
+          WHERE ingestion_date = CURRENT_DATE()
+            AND ingestion_timestamp > event_timestamp
+          GROUP BY hours_late
+          ORDER BY hours_late
+
+      - title: "Storage Usage by Layer"
+        type: pie_chart
+        query: |
+          SELECT
+            data_layer,
+            SUM(size_gb) as storage_gb
+          FROM storage_metrics
+          WHERE metric_date = CURRENT_DATE()
+          GROUP BY data_layer
+
+  - name: "Data Quality Dashboard"
+    refresh_interval: 300s
+    panels:
+      - title: "Quality Checks Summary"
+        type: heatmap
+        query: |
+          SELECT
+            check_date,
+            check_type,
+            CASE
+              WHEN pass_rate >= 0.99 THEN 'Green'
+              WHEN pass_rate >= 0.95 THEN 'Yellow'
+              ELSE 'Red'
+            END as status
+          FROM (
+            SELECT
+              DATE(check_timestamp) as check_date,
+              check_type,
+              SUM(CASE WHEN passed THEN 1 ELSE 0 END) / COUNT(*) as pass_rate
+            FROM quality_checks
+            WHERE check_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+            GROUP BY check_date, check_type
+          )
+
+      - title: "Duplicate Detection"
+        type: timeseries
+        query: |
+          SELECT
+            process_date,
+            duplicate_count,
+            duplicate_rate
+          FROM duplicate_metrics
+          WHERE process_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
+          ORDER BY process_date
+
+      - title: "Schema Validation"
+        type: table
+        query: |
+          SELECT
+            table_name,
+            last_validated,
+            schema_version,
+            validation_status,
+            missing_fields,
+            extra_fields
+          FROM schema_validation
+          WHERE last_validated >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR)
+          ORDER BY last_validated DESC
+
+# Logging Configuration
+logging:
+  structured_logs:
+    format: json
+    fields:
+      - timestamp
+      - level
+      - pipeline_name
+      - stage
+      - process_date
+      - record_count
+      - duration
+      - error_message
+      - stack_trace
+
+  log_retention:
+    error_logs: 90_days
+    warning_logs: 30_days
+    info_logs: 7_days
+    debug_logs: 1_day
+
+  log_aggregation:
+    destination: centralized_logging_system
+    index_pattern: "etl-ad-click-*"
+
+# SLOs (Service Level Objectives)
+slos:
+  - name: pipeline_availability
+    target: 99.5
+    measurement: |
+      (successful_runs / total_runs) * 100
+    window: 30_days
+
+  - name: data_freshness
+    target: 2_hours
+    measurement: |
+      MAX(TIMESTAMP_DIFF(processing_complete, event_timestamp, HOUR))
+    window: rolling_24h
+
+  - name: data_quality
+    target: 99.0
+    measurement: |
+      (valid_records / total_records) * 100
+    window: 7_days
+
+  - name: processing_time
+    target: 60_minutes
+    measurement: |
+      P95(pipeline_duration_seconds / 60)
+    window: rolling_7d
+
+# Runbook Templates
+runbooks:
+  - issue: pipeline_failure
+    steps:
+      - Check Airflow logs for specific error
+      - Verify source data availability in GCS
+      - Check Dataproc cluster status and logs
+      - Validate schema compatibility
+      - Check for data quality failures
+      - If data issue, move bad files to quarantine
+      - Restart failed task with backfill if needed
+      - Monitor subsequent runs
+
+  - issue: high_duplicate_rate
+    steps:
+      - Identify source of duplicates (ingestion vs processing)
+      - Check if deduplication logic is working
+      - Review event_id generation in source system
+      - Run manual deduplication job if needed
+      - Update duplicate detection rules
+
+  - issue: slow_performance
+    steps:
+      - Check Dataproc cluster metrics (CPU, memory, disk)
+      - Review Spark UI for bottlenecks
+      - Check for data skew in partitions
+      - Verify file sizes are optimal (128-256MB)
+      - Run OPTIMIZE on Delta tables
+      - Consider scaling cluster or adjusting partitions
+
+  - issue: storage_full
+    steps:
+      - Run VACUUM on Delta tables
+      - Archive old partitions to cold storage
+      - Delete unnecessary checkpoints
+      - Review retention policies
+      - Increase storage quota if needed
+
+# Cost Monitoring
+cost_tracking:
+  budgets:
+    - name: monthly_etl_budget
+      amount: 10000
+      currency: USD
+      alerts:
+        - threshold: 50
+          action: email_notification
+        - threshold: 80
+          action: slack_notification
+        - threshold: 90
+          action: page_finance_team
+
+  cost_optimization:
+    recommendations:
+      - Use preemptible instances for non-critical workloads
+      - Schedule heavy processing during off-peak hours
+      - Implement incremental processing where possible
+      - Use columnar formats and compression
+      - Archive old data to cheaper storage tiers
+      - Right-size compute resources based on actual usage
